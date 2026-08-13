@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import Collection
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
@@ -30,6 +30,9 @@ from kiro_crew.mcp_utils import (
 from kiro_crew.platform.governance import may_skip_gate_now
 from kiro_crew.security import redact_credentials, redact_exfiltration_urls
 from kiro_crew.sel import sel
+
+if TYPE_CHECKING:  # annotation-only; the runtime import stays function-local
+    from kiro_crew.mcp_gateway.shareability import ShareVerdict
 
 logger = logging.getLogger(__name__)
 
@@ -660,6 +663,14 @@ async def api_mcp_probe(request: web.Request) -> web.Response:
     from kiro_crew.mcp_discovery import probe_all  # noqa: F811
 
     servers = await probe_all()
+    # The operator just asked us to spawn every configured server, which is the
+    # only moment the shareability pre-flight is affordable. Evaluate the ones
+    # whose execution identity has no cached measurement; failures here must not
+    # cost the probe its response, since status and tools are what was asked for.
+    try:
+        await _evaluate_shareability(servers)
+    except Exception:
+        logger.debug("shareability evaluation failed; probe result unaffected", exc_info=True)
     # Read global mcp.json for enabled/disabledTools state
     global_mcps: dict[str, Any] = {}
     try:
@@ -678,6 +689,23 @@ async def api_mcp_probe(request: web.Request) -> web.Response:
     _mcp_probe_cache[:] = result
     _mcp_probe_ts = time.time()
     return web.json_response(result)
+
+
+async def _evaluate_shareability(servers: list[Any]) -> None:
+    """Pre-flight any server whose execution identity has no cached measurement.
+
+    Separated from the endpoint so the probe's own contract — status and tools —
+    cannot be changed by a shareability failure.
+    """
+    from kiro_crew.config.loader import KiroCrewConfig  # noqa: F811
+    from kiro_crew.mcp_gateway.evaluate import evaluate_new_servers
+
+    socket_path = KiroCrewConfig.load().mcp_gateway.socket_path
+    if not socket_path:
+        # No broker configured on this host, so nothing can be shared and the
+        # spawns would buy nothing.
+        return
+    await evaluate_new_servers(list(servers), Path(socket_path).parent)
 
 
 async def api_mcp_probe_cached(request: web.Request) -> web.Response:
@@ -2203,11 +2231,23 @@ async def api_mcp_gateway_servers(request: web.Request) -> web.Response:
                         "agents": set(),
                         "transport": "stdio" if "command" in entry else "http",
                         "entry_poolable": False,
+                        # Env NAMES only. The recommendation needs to know
+                        # whether a per-session rotating credential is declared;
+                        # it must never touch the values.
+                        "env_names": set(),
                     }
                     rows[name] = row
                 row["agents"].add(str(agent_name))
                 if entry.get("poolable") is True:
                     row["entry_poolable"] = True
+                declared_env = entry.get("env")
+                if isinstance(declared_env, dict):
+                    row["env_names"].update(str(k) for k in declared_env)
+
+    # Hazards the gateway observed while a server was actually shared. Read once
+    # for the whole response: it is a single small file, and re-reading it per
+    # row would let two rows disagree within one payload.
+    observed = _observed_hazards()
 
     result: list[dict[str, Any]] = []
     for name in sorted(rows):
@@ -2236,9 +2276,97 @@ async def api_mcp_gateway_servers(request: web.Request) -> web.Response:
                 "agents": sorted(row["agents"]),
                 "transport": row["transport"],
                 "denylisted": denylisted,
+                # Advisory only. Never auto-applied: the evidence is weaker
+                # than proof (the probe handshakes as a different client than
+                # the gateway does), so the operator decides.
+                "recommendation": _assess_server(
+                    name,
+                    is_stdio=is_stdio,
+                    env_names=tuple(sorted(row["env_names"])),
+                    observed_hazards=observed.get(name, ()),
+                ).to_dict(),
             }
         )
     return web.json_response({"servers": result})
+
+
+def _observed_hazards() -> dict[str, tuple[str, ...]]:
+    """Per-server hazard codes gatewayd persisted, or ``{}`` when unavailable.
+
+    Absence is not an error and not a claim of safety — it means nothing has
+    been observed yet, which is exactly how ``shareability.assess`` treats it.
+    """
+    from kiro_crew.config.loader import KiroCrewConfig  # noqa: F811
+    from kiro_crew.mcp_gateway import hazards
+
+    try:
+        socket_path = KiroCrewConfig.load().mcp_gateway.socket_path
+        if not socket_path:
+            return {}
+        return hazards.load_ledger(Path(socket_path).parent).as_dict()
+    except OSError:
+        return {}
+
+
+def _assess_server(
+    name: str,
+    *,
+    is_stdio: bool,
+    env_names: tuple[str, ...],
+    observed_hazards: tuple[str, ...],
+) -> "ShareVerdict":
+    """Build evidence for one row and hand it to the verdict engine.
+
+    All the judgement lives in ``shareability``; this function only gathers.
+    Probe metadata is read from the discovery cache rather than probing here —
+    starting a server to render a table would spawn every configured MCP on
+    every page load, and probing is deliberately an explicit user action.
+    """
+    from kiro_crew.mcp_discovery import _MANAGED_SERVER_NAMES, probe_metadata
+    from kiro_crew.mcp_gateway.shareability import ShareEvidence, assess
+
+    meta = probe_metadata(name)
+    pre = _cached_preflight(name)
+    return assess(
+        ShareEvidence(
+            name=name,
+            is_stdio=is_stdio,
+            is_first_party=name in _MANAGED_SERVER_NAMES,
+            probe_ok=bool(meta and meta.status == "ok"),
+            capabilities=meta.capabilities if meta else None,
+            protocol_version=meta.protocol_version if meta else "",
+            tool_annotations=list(meta.tool_annotations) if meta else [],
+            has_tools=bool(meta and meta.tools),
+            declared_env_names=env_names,
+            observed_hazards=observed_hazards,
+            preflight_ran=pre[0] if pre else None,
+            preflight_caller_sensitive=pre[1] if pre else False,
+        )
+    )
+
+
+def _cached_preflight(name: str) -> tuple[bool, bool] | None:
+    """``(ran, caller_sensitive)`` for *name*, or None when never evaluated.
+
+    Looked up by NAME here rather than by execution identity: the row builder
+    does not carry the command hash, and a mismatch is self-correcting — the
+    next explicit probe re-derives under the right key. Returning None keeps a
+    server honestly ``unknown`` until it has actually been provoked.
+    """
+    from kiro_crew.config.loader import KiroCrewConfig  # noqa: F811
+    from kiro_crew.mcp_gateway.verdict_cache import load_cache
+
+    try:
+        socket_path = KiroCrewConfig.load().mcp_gateway.socket_path
+        if not socket_path:
+            return None
+        cache = load_cache(Path(socket_path).parent)
+    except OSError:
+        return None
+    for key, entry in cache.entries_by_name(name):
+        del key
+        return (entry.ran, entry.caller_sensitive)
+    return None
 
 
 async def api_mcp_gateway_set_stub(request: web.Request) -> web.Response:
