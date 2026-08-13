@@ -1784,6 +1784,164 @@ def _alias_family_base(key: str) -> str:
     return base if base and tail.isdigit() else key
 
 
+def _connection_tool_aliases_enabled() -> bool:
+    """True when the Connections tool-alias pass may write ``toolAliases``.
+
+    Read raw from ``config.json`` (the ``kiro_hooks`` precedent) rather than
+    declared on the config dataclass: this is a dark-launch gate that retires
+    once the alias behaviour is the only behaviour, and an undeclared key costs
+    the schema nothing in the meantime.
+    """
+    connections = (_load_json(_mc_config_path()) or {}).get("connections")
+    if not isinstance(connections, dict):
+        return False
+    return connections.get("tool_aliases") is True
+
+
+def _apply_connection_tool_aliases(config: dict) -> None:
+    """Resolve exposed-provider tool-name collisions into ``config['toolAliases']``.
+
+    Without this, two exposed providers that ship the same tool name leave one of
+    the two unreachable -- kiro-cli addresses a tool by bare name, so the later
+    mount shadows the earlier one silently.
+
+    :mod:`kiro_crew.connections.tool_aliases` owns invariants 1-6, which decide
+    WHICH aliases resolve (registry-sourced, collision-only, exposed-and-verified
+    providers). The THREE below are this function's, and govern how a resolution
+    is written into a spec that a user also edits:
+
+    * **Flag off => byte-identical emission.** The key is neither created nor
+      cleared, so a spec built with the gate off is indistinguishable from one
+      built before this pass existed. Nothing else here reads ``toolAliases``,
+      so leaving a stale key alone cannot mislead a later pass -- and clearing it
+      would make "off" a distinct third behaviour instead of a no-op. A no
+      collision resolution likewise writes nothing, so the common install (zero
+      or one exposed provider) gains no empty object.
+
+    * **The generated subset is a pure function of the CURRENT registry.** A ref is
+      recognised as this pass's own output when its alias RE-DERIVES from the ref
+      itself (``<slug>_<tool>``, see
+      :func:`~kiro_crew.connections.tool_aliases.is_generated_alias`); those pairs
+      are dropped before merging and then recomputed from scratch. Merging onto
+      them instead is what made "user-authored wins" preserve the LAST rebuild's
+      generated refs: the merge is idempotent, so a rename survived the mount that
+      justified it going away. Derivation is used rather than a match against the
+      current declarations, which cannot survive a withdrawn declaration, and
+      rather than a ``<slug>_`` prefix test, which would claim a user's
+      hand-written ``linear_issues`` and delete it. Every pair whose ownership is
+      unproven is by definition the user's and still wins over the registry
+      default.
+
+    * **A generated alias never lands on a name already in use.** The destination
+      is checked against surviving alias targets, the declared natural names of
+      exposed providers, every tool name named in a per-tool ``tools`` ref of ANY
+      exposed server (custom servers included), and the builtin names in
+      ``tools``; a conflict skips that one alias with a warning. Renaming onto an
+      occupied name would recreate the shadowing this pass exists to remove, so it
+      fails safe to shadowing rather than to a silent overwrite. A custom server
+      mounted WHOLE publishes its names only at runtime and is out of scope by
+      construction -- see the module docstring's OUT OF SCOPE note.
+
+    Mutates *config* in place. Idempotent: the resolution is a pure function of
+    the exposed provider set, so a rebuild that changes no mounts rewrites the
+    same map (or leaves the same absence).
+    """
+    if not _connection_tool_aliases_enabled():
+        return
+
+    servers = config.get("mcpServers")
+    if not isinstance(servers, dict):
+        return
+
+    tools = config.get("tools")
+    tool_refs = tools if isinstance(tools, list) else []
+
+    try:
+        # Imported here, not at module scope: kiro_crew.connections.registry
+        # validates the committed registry at MODULE level, so a missing or
+        # malformed registry.json would raise on `import kiro_crew.agent` --
+        # before the guard below can run -- and take down the very module that
+        # installs and repairs the agent spec. Deferring the import keeps a data
+        # file from breaking the recovery path, and keeps a registry read off
+        # agent.py's import cost for every install that never enables this.
+        from kiro_crew.connections.tool_aliases import (
+            exposed_declared_tools,
+            is_generated_alias,
+            natural_tool_names,
+            resolve_tool_aliases,
+            statically_visible_tool_names,
+        )
+
+        exposed = exposed_declared_tools(servers, tool_refs)
+        aliases = resolve_tool_aliases(exposed)
+        reserved_natural = natural_tool_names(exposed)
+        reserved_visible = statically_visible_tool_names(tool_refs)
+    except Exception:  # noqa: BLE001 — a malformed registry must not fail a rebuild
+        logger.warning("Skipping Connections tool aliases: registry unavailable", exc_info=True)
+        return
+
+    existing = config.get("toolAliases")
+    # A pre-existing non-dict value (hand-edited ``toolAliases: []``) is replaced
+    # rather than merged onto: kiro-cli rejects the whole spec over it, so
+    # self-healing costs nothing a working config would miss.
+    existing_map = existing if isinstance(existing, dict) else None
+
+    # Drop only the pairs THIS pass would itself have written -- an alias that
+    # re-derives from its own ref -- and keep everything else, whose generated
+    # ownership is unproven and therefore the user's. Then recompute; see the
+    # staleness invariant above. A non-string alias is dropped for the same reason
+    # a non-dict container is replaced: kiro-cli rejects the entire spec over it,
+    # so preserving it would protect a hand-edit by costing the user every tool.
+    retained = {
+        ref: alias
+        for ref, alias in (existing_map or {}).items()
+        if isinstance(ref, str) and isinstance(alias, str) and not is_generated_alias(ref, alias)
+    }
+
+    # Destination guard: everything a generated alias must not collide with.
+    occupied = set(retained.values())
+    occupied |= reserved_natural
+    occupied |= reserved_visible
+    occupied |= {ref for ref in tool_refs if isinstance(ref, str) and not ref.startswith("@")}
+
+    accepted: dict[str, str] = {}
+    for ref, alias in aliases.items():
+        if ref in retained:
+            # Hand-authored override for this exact ref: the user's alias stands
+            # and the generated one is not a second entry.
+            continue
+        if alias in occupied:
+            logger.warning(
+                "Skipping Connections tool alias %s -> %r: the name is already in use "
+                "by another alias or tool, so renaming onto it would shadow that tool",
+                ref,
+                alias,
+            )
+            continue
+        accepted[ref] = alias
+        occupied.add(alias)
+
+    merged = dict(sorted({**accepted, **retained}.items()))
+    if not merged:
+        # Nothing generated AND nothing hand-authored survived. Absent stays
+        # absent (gate-off parity); a key holding only this pass's now-stale
+        # output is REMOVED rather than emptied, so the spec returns to exactly
+        # the shape it had before any alias was ever written.
+        if existing is not None:
+            config.pop("toolAliases", None)
+            logger.debug("Cleared Connections tool aliases: no collisions among exposed providers")
+        return
+
+    if merged != existing:
+        config["toolAliases"] = merged
+        logger.debug(
+            "Connections tool aliases written: %s generated, %s retained (%s)",
+            len(accepted),
+            len(retained),
+            ", ".join(f"{ref}->{alias}" for ref, alias in merged.items()),
+        )
+
+
 def _normalize_mcp_server_keys(config: dict) -> None:
     """Rewrite any slash-containing ``mcpServers`` key to its slash-free alias.
 
@@ -2701,6 +2859,8 @@ def rebuild_agent_config(*, clean: bool = False) -> Path:
     # Final dedup (preserves order).
     for key in ("tools", "allowedTools"):
         config[key] = list(dict.fromkeys(config.get(key, [])))
+
+    _apply_connection_tool_aliases(config)
 
     # LAST governance pass over the auto-approve LIST itself. The writers above
     # apply the ceiling to entries THEY add, but a builtin auto-approve (fs_read,
